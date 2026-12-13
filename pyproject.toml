@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flightspect"
+version = "0.1.0"
+description = "Find what went wrong in a PX4 flight log (ULog), from the command line or any AI agent over MCP"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "rodricksz4h5" }]
+keywords = ["px4", "ulog", "drone", "uav", "flight log", "crash analysis", "autopilot", "mcp"]
+classifiers = [
+    "Topic :: Scientific/Engineering",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "pyulog>=1.2,<2",
+    "numpy>=1.25",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=2,<3"]
+dev = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/rodricksz4h5/flightspect"
+
+[project.scripts]
+flightspect = "flightspect.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

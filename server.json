@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.rodricksz4h5/flightspect",
+  "title": "flightspect",
+  "description": "Find what went wrong in PX4 flight logs (ULog): failsafes, failures, EKF, motors, stats, CSV",
+  "repository": {
+    "url": "https://github.com/rodricksz4h5/flightspect",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "flightspect-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
