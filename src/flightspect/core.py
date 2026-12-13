@@ -38,6 +38,7 @@ MAX_GAPS = 10
 DEFAULT_EXPORT_ROWS = 1_000_000
 MAX_EXPORT_ROWS = 10_000_000
 EXPORT_SECONDS = 600.0
+MAX_EXPORT_BYTES = 4 * 1024 ** 3
 
 
 def _r(x: Any, nd: Optional[int] = None) -> Any:
@@ -97,7 +98,7 @@ def _fields(d: Dict[str, np.ndarray], wanted: Optional[Sequence[str]], topic: st
         return numeric[:MAX_FIELDS]
     missing = [f for f in wanted if f not in d]
     if missing:
-        sample = ", ".join(numeric[:20])
+        sample = ", ".join(text(n)[:60] for n in numeric[:20])
         raise FlightSpectError(f"{topic} has no field {text(missing[0])!r}; fields include: {sample}")
     out = []
     for f in wanted:
@@ -150,7 +151,7 @@ def _system(log: Log) -> Dict[str, Any]:
                       ("sys_os_name", "os"), ("sys_os_ver_release", "os_version"), ("sys_uuid", "uuid")):
         if key in i:
             v = i[key]
-            out[name] = text(v) if not isinstance(v, (int, float)) else v
+            out[name] = _r(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else text(v)
     rel = px4.release_text(log.release)
     if rel:
         out["firmware"] = rel
@@ -177,7 +178,7 @@ def _modes(log: Log, ctx: checks.Context) -> List[Dict[str, Any]]:
     out = []
     for k, i in enumerate(idx):
         end = float(t[idx[k + 1]]) if k + 1 < len(idx) else log.duration_s
-        out.append({"t": _t(float(t[i])), "until_t": _t(end), "mode": px4.nav_state(int(n[i])),
+        out.append({"t": _t(float(t[i])), "until_t": _t(end), "mode": px4.nav_state(int(n[i]), log.release),
                     "armed": checks._inside(float(t[i]), ctx.armed)})
     return out
 
@@ -205,6 +206,7 @@ def info(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, params: Optional
             if n > 1 and t[-1] > t[0]:
                 entry["rate_hz"] = _r((n - 1) / float(t[-1] - t[0]), 2)
         topics.append(entry)
+    modes = _modes(log, ctx)
     msgs = log.messages()
     levels: Dict[str, int] = {}
     for m in msgs:
@@ -228,7 +230,7 @@ def info(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, params: Optional
         "duration_s": _r(log.duration_s, 3),
         "flights": flights,
         "armed_from": ctx.armed_source,
-        "modes": _modes(log, ctx)[:MAX_MODES],
+        "modes": modes[:MAX_MODES],
         "messages": {"counts": levels, "shown": [{"t": _t(float(log.t(m.t_us))), "level": m.level,
                                                   "text": text(m.text), "source": m.source} for m in shown],
                      "more_warnings_or_errors": max(0, len(important) - len(shown))},
@@ -236,7 +238,7 @@ def info(path: str, offset: int = 0, limit: int = DEFAULT_PAGE, params: Optional
         "parameters": {"count": len(log.params)},
         "topics": {"total": len(topics), "offset": offset, "items": topics[offset:offset + limit]},
     }
-    if len(_modes(log, ctx)) > MAX_MODES:
+    if len(modes) > MAX_MODES:
         result["modes_truncated"] = True
     if offset + limit < len(topics):
         result["topics"]["next_offset"] = offset + limit
@@ -509,9 +511,13 @@ def export_csv(path: str, out: str, topic: str, fields: Optional[Sequence[str]] 
                 if rows >= max_rows:
                     stopped = f"max_rows ({max_rows:,})"
                     break
-                if rows % 10000 == 0 and time.monotonic() > deadline:
-                    stopped = f"the {EXPORT_SECONDS:g} s time limit"
-                    break
+                if rows % 10000 == 0:
+                    if time.monotonic() > deadline:
+                        stopped = f"the {EXPORT_SECONDS:g} s time limit"
+                        break
+                    if f.tell() > MAX_EXPORT_BYTES:
+                        stopped = f"the {MAX_EXPORT_BYTES // 1024 ** 3} GiB file size limit"
+                        break
                 w.writerow([f"{float(t[i]):.6f}", int(d["timestamp"][i])] + [_cell(c[i].item()) for c in cols])
                 rows += 1
         if overwrite:

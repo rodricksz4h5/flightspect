@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import px4
+from .paths import text
 from .ulog import UNDEFINED_EVENT, Log
 
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -30,6 +31,8 @@ TRACKING_ERROR_DEG = 20.0   # flightspect: attitude more than this far from its 
 MOTOR_SATURATION = 0.99     # fraction of the output range counted as "at maximum"
 MOTOR_OTHERS_BELOW = 0.80   # flightspect: one motor at maximum counts only while the others average below this
 MAX_GROUP_TIMES = 5
+MAX_MESSAGE_FINDINGS = 50   # distinct logged messages reported as findings
+MAX_MESSAGE_CHARS = 300
 ACRO = 10                   # vehicle_status.nav_state of Acro         # times listed for a repeated finding
 
 
@@ -171,7 +174,7 @@ def check_messages(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
             continue  # an ID without its definition says nothing a reader can use
         if m.level == "warning" and not _inside(t, ctx.armed):
             continue  # pre-flight warnings are common and mostly about arming checks
-        groups.setdefault((m.level, m.text), []).append(t)
+        groups.setdefault((m.level, text(m.text)[:MAX_MESSAGE_CHARS]), []).append(t)
     out = []
     for (level, msg), times in groups.items():
         sev = "critical" if level in ("emergency", "alert", "critical") else ("warning" if level == "error" else "info")
@@ -181,6 +184,14 @@ def check_messages(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
                            f"{len(times)} time(s)" + (", first while armed" if _inside(times[0], ctx.armed) else ""),
                            "px4", count=len(times), source="logged messages",
                            extra={"times": [_r(x) for x in times[:MAX_GROUP_TIMES]]} if len(times) > 1 else {}))
+    if len(out) > MAX_MESSAGE_FINDINGS:
+        out.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.t_s))
+        rest = out[MAX_MESSAGE_FINDINGS:]
+        out = out[:MAX_MESSAGE_FINDINGS]
+        out.append(Finding("info", "logged message", min(f.t_s for f in rest),
+                           f"{len(rest)} more distinct logged messages not listed",
+                           f"ulog_info lists PX4's messages; {sum(1 for f in rest if f.severity == 'critical')} "
+                           "of these are critical", "px4", count=len(rest), source="logged messages"))
     return out, None
 
 
@@ -272,7 +283,7 @@ def check_failsafe(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
                 ti = float(t[i])
                 if not _inside(ti, ctx.armed):
                     continue
-                mode = px4.nav_state(int(vs["nav_state"][i])) if "nav_state" in vs else None
+                mode = px4.nav_state(int(vs["nav_state"][i]), ctx.log.release) if "nav_state" in vs else None
                 end = np.flatnonzero(~v[i:])
                 until = float(t[i + end[0]]) if end.size else None
                 out.append(Finding("warning", "failsafe", ti, "Failsafe triggered",
@@ -346,7 +357,7 @@ def check_battery(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
                 if not _inside(ti, ctx.armed):
                     continue
                 name = px4.BATTERY_WARNINGS.get(int(w[i]), f"warning {int(w[i])}")
-                sev = "warning" if int(w[i]) in (1, 6) else "critical"
+                sev = px4.BATTERY_WARNING_SEVERITY.get(int(w[i]), "critical")
                 v = d.get("voltage_v")
                 volts = f" at {float(v[i]):.2f} V" if v is not None and float(v[i]) > 0 else ""
                 out.append(Finding(sev, "battery", ti, f"Battery warning: {name}{tag}",
@@ -399,26 +410,52 @@ def check_vibration(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
                         "flight-review", until_s=float(t[long[-1][1]]),
                         source=f"vehicle_imu_status{':' + str(multi) if multi else ''}.accel_vibration_metric"))
                     break
-    # accelerometer clipping: the sensor hit its range limit
+    # accelerometer clipping: the sensor hit its range limit. vehicle_imu_status (1.11+)
+    # carries running totals at the IMU rate; sensor_accel is logged at about 1 Hz, so its
+    # per-sample counters miss most clipping and are used only when nothing else is logged.
     clips = []
-    for multi, d in ctx.log.instances("sensor_accel"):
-        keys = [k for k in ("clip_counter[0]", "clip_counter[1]", "clip_counter[2]") if k in d]
-        if not keys:
-            continue
-        t = ctx.t(d)
-        fly = _within(t, ctx.airborne) if ctx.airborne_source else _within(t, ctx.armed)
-        total = sum(d[k].astype(np.int64) for k in keys)
-        hit = fly & (total > 0)
-        if hit.any():
-            clips.append((multi, int(total[fly].sum()), float(t[np.flatnonzero(hit)[0]])))
-    for multi, n, first in clips:
-        out.append(Finding("warning", "vibration", first, f"Accelerometer {multi} clipping: {n} samples in flight",
-                           "The accelerometer reached the end of its range; PX4's vibration guide says clipping "
-                           "should not happen in flight and causes position and altitude errors.",
-                           "px4", source=f"sensor_accel{':' + str(multi) if multi else ''}.clip_counter"))
+    imu = [(m, d) for m, d in ctx.log.instances("vehicle_imu_status") if "accel_clipping[0]" in d]
+    window = (lambda t: _within(t, ctx.airborne)) if ctx.airborne_source else (lambda t: _within(t, ctx.armed))
+    if imu:
+        for multi, d in imu:
+            t = ctx.t(d)
+            total = sum(d[f"accel_clipping[{k}]"].astype(np.int64) for k in range(3) if f"accel_clipping[{k}]" in d)
+            step = np.diff(total, prepend=total[:1])
+            step = np.where(step > 0, step, 0)  # a counter reset is not clipping
+            hit = window(t) & (step > 0)
+            if hit.any():
+                clips.append((multi, int(step[hit].sum()), float(t[np.flatnonzero(hit)[0]]),
+                              f"vehicle_imu_status{':' + str(multi) if multi else ''}.accel_clipping"))
+    else:
+        for multi, d in ctx.log.instances("sensor_accel"):
+            keys = [k for k in ("clip_counter[0]", "clip_counter[1]", "clip_counter[2]") if k in d]
+            if not keys:
+                continue
+            t = ctx.t(d)
+            total = sum(d[k].astype(np.int64) for k in keys)
+            hit = window(t) & (total > 0)
+            if hit.any():
+                clips.append((multi, int(total[hit].sum()), float(t[np.flatnonzero(hit)[0]]),
+                              f"sensor_accel{':' + str(multi) if multi else ''}.clip_counter (logged samples only)"))
+    for multi, n, first, source in clips:
+        out.append(Finding("warning", "vibration", first, f"Accelerometer {multi} clipping in flight: {n} clip events",
+                           "The accelerometer reached the end of its range (events summed over the three axes); "
+                           "PX4's vibration guide says clipping should not happen in flight and causes position "
+                           "and altitude errors.", "px4", count=1, source=source))
     if skipped and not clips:
         return out, skipped
     return out, None
+
+
+# estimator_status.filter_fault_flags (EstimatorStatus.msg, unchanged 1.9 to 1.18)
+_FAULT_BITS = {
+    **{b: f"numerical error fusing {n}" for b, n in enumerate(
+        ["magnetometer X", "magnetometer Y", "magnetometer Z", "magnetic heading", "magnetic declination",
+         "airspeed", "sideslip", "optical flow X", "optical flow Y", "north velocity", "east velocity",
+         "down velocity", "north position", "east position", "down position"])},
+    15: "bad delta-velocity bias estimate", 16: "bad vertical accelerometer data",
+    17: "delta-velocity clipping",
+}
 
 
 def check_estimator(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
@@ -430,10 +467,14 @@ def check_estimator(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
     armed = _within(t, ctx.armed)
     if "filter_fault_flags" in es:
         f = es["filter_fault_flags"].astype(np.int64)
-        for i in np.flatnonzero((f != 0) & armed)[:1]:
-            out.append(Finding("critical", "estimator", float(t[i]), "EKF filter fault",
-                               f"estimator_status.filter_fault_flags = 0x{int(f[i]):x}: a numerical fault in the "
-                               "state estimator", "px4", source="estimator_status.filter_fault_flags"))
+        prev = np.concatenate(([0], f[:-1]))
+        for i in np.flatnonzero(((f & ~prev) != 0) & armed):
+            new = int(f[i] & ~prev[i])
+            names = [_FAULT_BITS.get(b, f"bit {b}") for b in range(32) if new & (1 << b)]
+            sev = "critical" if any(b <= 14 or b == 16 for b in range(32) if new & (1 << b)) else "warning"
+            out.append(Finding(sev, "estimator", float(t[i]), "EKF fault: " + ", ".join(names),
+                               f"estimator_status.filter_fault_flags set 0x{new:x} (now 0x{int(f[i]):x})", "px4",
+                               source="estimator_status.filter_fault_flags"))
     window = _within(t, ctx.airborne) if ctx.airborne_source else armed
     names = {"vel_test_ratio": "velocity", "pos_test_ratio": "position", "hgt_test_ratio": "height",
              "mag_test_ratio": "magnetometer"}
@@ -480,6 +521,31 @@ def check_gps(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
     return out, None
 
 
+def _frame(ctx: Context) -> Tuple[Optional[bool], bool]:
+    """(multicopter?, VTOL?). vehicle_status.vehicle_type first; some logs (1.16 SITL among
+    them) leave it 0, and then vehicle_status.system_type or the MAV_TYPE parameter (MAVLink
+    MAV_TYPE) decide. None when nothing says."""
+    vs = ctx.log.data("vehicle_status")
+    vtol = bool(vs is not None and "is_vtol" in vs and vs["is_vtol"].astype(bool).any())
+    if vs is not None and "vehicle_type" in vs and len(vs["vehicle_type"]):
+        known = vs["vehicle_type"][vs["vehicle_type"] != 0]
+        if known.size:
+            return bool((known == 1).mean() > 0.5) or vtol and bool((known == 1).any()), vtol
+    mav = None
+    if vs is not None and "system_type" in vs and len(vs["system_type"]):
+        mav = int(np.bincount(vs["system_type"].astype(np.int64)).argmax())
+    if mav is None or mav == 0:
+        p = ctx.log.param("MAV_TYPE")
+        mav = int(p) if p is not None else None
+    if mav is None:
+        return None, vtol
+    if mav in _VTOL_MAV_TYPES:
+        return True, True
+    return mav in _MAV_TYPE_ROTORS, vtol
+
+
+_VTOL_MAV_TYPES = {19, 20, 21, 22, 23, 24, 25}
+
 # MAVLink MAV_TYPE (the MAV_TYPE parameter) of multicopter frames -> rotor count
 _MAV_TYPE_ROTORS = {2: 4, 3: 2, 13: 6, 14: 8, 15: 3, 29: 12}
 
@@ -503,48 +569,77 @@ def _motor_outputs(ctx: Context) -> Optional[Tuple[np.ndarray, List[np.ndarray],
         cols = [c for c in cols if np.isfinite(c).any()]
         if cols:
             return ctx.t(am), cols, "actuator_motors.control"
-    ao = ctx.log.data("actuator_outputs")
-    if ao is None:
-        return None
     n = _rotor_count(ctx)
     if n is None:
         return None
-    t = ctx.t(ao)
-    fly = _within(t, ctx.airborne)
-    if not fly.any():
-        return None
-    cols = []
-    for i in range(min(n, 16)):
-        key = f"output[{i}]"
-        if key not in ao:
-            break
-        hi = ctx.log.param(f"PWM_MAIN_MAX{i + 1}", -1)
-        lo = ctx.log.param(f"PWM_MAIN_MIN{i + 1}", -1)
-        if hi is None or hi <= 0:
-            hi = ctx.log.param("PWM_MAX", 2000)
-        if lo is None or lo <= 0:
-            lo = ctx.log.param("PWM_MIN", 1000)
-        if hi <= lo:
+    lo_hi = _pwm_range(ctx, n)
+    best = None
+    for multi, ao in ctx.log.instances("actuator_outputs"):
+        if not len(ao["timestamp"]):
             continue
-        col = ao[key].astype(np.float64)
-        # only outputs that move in flight between their limits are taken as motors
-        flown = col[fly]
-        if flown.size == 0 or not ((flown > lo + 0.05 * (hi - lo)).mean() > 0.5) or np.ptp(flown) < 1:
-            cols.append(np.full(col.shape, np.nan))
+        t = ctx.t(ao)
+        fly = _within(t, ctx.airborne)
+        if not fly.any():
             continue
-        cols.append((col - lo) / (hi - lo))
-    if not any(np.isfinite(c).any() for c in cols):
+        cols = []
+        for i in range(min(n, 16)):
+            key = f"output[{i}]"
+            if key not in ao:
+                break
+            lo, hi = lo_hi[i]
+            col = ao[key].astype(np.float64)
+            # only outputs that move in flight between their limits are taken as motors
+            flown = col[fly]
+            if flown.size == 0 or not ((flown > lo + 0.05 * (hi - lo)).mean() > 0.5) or np.ptp(flown) < 1:
+                cols.append(np.full(col.shape, np.nan))
+                continue
+            cols.append((col - lo) / (hi - lo))
+        moving = sum(1 for c in cols if np.isfinite(c).any())
+        if moving and (best is None or moving > best[0]):
+            src = f"actuator_outputs{':' + str(multi) if multi else ''}.output ({lo_hi.source})"
+            best = (moving, t, cols, src)
+    if best is None:
         return None
-    return t, cols, "actuator_outputs.output (PWM_MAIN_MAXn / PWM_MAX)"
+    return best[1], best[2], best[3]
+
+
+class _Range(list):
+    source = ""
+
+
+def _pwm_range(ctx: Context, n: int) -> "_Range":
+    """(min, max) PWM per motor output and the parameters they came from. With control
+    allocation (always from 1.14; in 1.13 when SYS_CTRL_ALLOC=1) each output has
+    PWM_MAIN_MINn/MAXn; before, PWM_MAIN_MIN/MAX (1.12, 1.13) or PWM_MIN/MAX apply to all."""
+    p = ctx.log.param
+    rel = ctx.log.release
+    alloc = p("SYS_CTRL_ALLOC")
+    per_output = (alloc is not None and int(alloc) == 1) or (rel is not None and (rel[0], rel[1]) >= (1, 14)) or (
+        alloc is None and p("PWM_MAIN_MAX") is None and p("PWM_MAX") is None and (p("PWM_MAIN_MAX1") or -1) > 0)
+    out = _Range()
+    if per_output:
+        for i in range(min(n, 16)):
+            lo, hi = p(f"PWM_MAIN_MIN{i + 1}"), p(f"PWM_MAIN_MAX{i + 1}")
+            out.append((float(lo) if lo and lo > 0 else 1000.0, float(hi) if hi and hi > 0 else 2000.0))
+        out.source = "PWM_MAIN_MINn/MAXn"
+        return out
+    for lo_name, hi_name in (("PWM_MAIN_MIN", "PWM_MAIN_MAX"), ("PWM_MIN", "PWM_MAX")):
+        lo, hi = p(lo_name), p(hi_name)
+        if hi is not None and hi > 0:
+            out.extend([(float(lo) if lo and lo > 0 else 1000.0, float(hi))] * min(n, 16))
+            out.source = f"{lo_name}/{hi_name}"
+            return out
+    out.extend([(1000.0, 2000.0)] * min(n, 16))
+    out.source = "PX4's default 1000 to 2000 us"
+    return out
 
 
 def check_motors(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
-    vs = ctx.log.data("vehicle_status")
-    if vs is not None and "vehicle_type" in vs and len(vs["vehicle_type"]):
-        if not (vs["vehicle_type"] == 1).any():
-            return [], "not a multicopter"
-        if "is_vtol" in vs and vs["is_vtol"].astype(bool).any():
-            return [], "a VTOL: its outputs mix motors and control surfaces"
+    mc, vtol = _frame(ctx)
+    if mc is False:
+        return [], "not a multicopter"
+    if vtol:
+        return [], "a VTOL: its outputs mix motors and control surfaces"
     if not ctx.airborne_source:
         return [], "no land detector, so flight time is unknown"
     got = _motor_outputs(ctx)
@@ -592,6 +687,11 @@ def check_motors(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
     return out, None
 
 
+def _angle_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """|a - b| in degrees, wrapped to 0..180."""
+    return np.abs((a - b + 180.0) % 360.0 - 180.0)
+
+
 def _euler(q0: np.ndarray, q1: np.ndarray, q2: np.ndarray, q3: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     roll = np.arctan2(2 * (q0 * q1 + q2 * q3), 1 - 2 * (q1 * q1 + q2 * q2))
     pitch = np.arcsin(np.clip(2 * (q0 * q2 - q3 * q1), -1, 1))
@@ -611,8 +711,8 @@ def check_attitude(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
     roll, pitch = _euler(va["q[0]"], va["q[1]"], va["q[2]"], va["q[3]"])
     out = []
     vs = ctx.log.data("vehicle_status")
-    multicopter = (vs is not None and "vehicle_type" in vs and bool((vs["vehicle_type"] == 1).all())
-                   and not ("is_vtol" in vs and vs["is_vtol"].astype(bool).any()))
+    mc, vtol = _frame(ctx)
+    multicopter = bool(mc) and not vtol
     if multicopter:
         for axis, angle, pname in (("roll", roll, "FD_FAIL_R"), ("pitch", pitch, "FD_FAIL_P")):
             limit = ctx.log.param(pname)
@@ -628,13 +728,20 @@ def check_attitude(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
     sp = ctx.log.data("vehicle_attitude_setpoint")
     # tracking: multicopters only (fixed-wing launches and VTOL transitions do not track a
     # setpoint this way), and not in Acro, which commands rates, not an attitude
-    if multicopter and sp is not None and "roll_body" in sp and len(sp["timestamp"]) > 1:
+    sp_angles = None
+    if sp is not None and len(sp["timestamp"]) > 1:
+        if "roll_body" in sp:  # up to 1.15
+            sp_angles = (np.degrees(sp["roll_body"]), np.degrees(sp["pitch_body"]))
+        elif "q_d[0]" in sp:  # 1.16 dropped roll_body and pitch_body
+            sp_angles = _euler(sp["q_d[0]"], sp["q_d[1]"], sp["q_d[2]"], sp["q_d[3]"])
+    if multicopter and sp_angles is not None:
         st = ctx.t(sp)
-        r_sp = np.degrees(_step_at(st, sp["roll_body"], t))
-        p_sp = np.degrees(_step_at(st, sp["pitch_body"], t))
-        err = np.maximum(np.abs(roll - r_sp), np.abs(pitch - p_sp))
+        r_sp = _step_at(st, sp_angles[0], t)
+        p_sp = _step_at(st, sp_angles[1], t)
+        err = np.maximum(_angle_diff(roll, r_sp), _angle_diff(pitch, p_sp))
+        err = np.where(np.isfinite(err), err, 0.0)  # NaN setpoints: nothing commanded
         controlled = np.ones(t.shape, dtype=bool)
-        if "nav_state" in vs:
+        if vs is not None and "nav_state" in vs:
             controlled = _step_at(ctx.t(vs), vs["nav_state"], t) != ACRO
         over = fly & controlled & (err > TRACKING_ERROR_DEG)
         long = [(a, b) for a, b in _runs(over) if t[b] - t[a] >= SUSTAIN_S]
@@ -646,6 +753,33 @@ def check_attitude(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
                                f"{float(t[b] - t[a]):.1f} s (peak {peak:.0f}°); {len(long)} such stretch(es) of "
                                f"{SUSTAIN_S:g} s or more", "flightspect", until_s=float(t[long[-1][1]]),
                                source="vehicle_attitude.q, vehicle_attitude_setpoint"))
+    return out, None
+
+
+def check_lockdown(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
+    """The motors stopped while still armed: the kill switch (manual_lockdown) or PX4's
+    lockdown (failure detector, termination). The disarm, if any, follows seconds later."""
+    aa = ctx.log.data("actuator_armed")
+    if aa is None or not any(k in aa for k in ("manual_lockdown", "lockdown")):
+        return [], "no actuator_armed lockdown flags"
+    t = ctx.t(aa)
+    out = []
+    for key, title, why in (("manual_lockdown", "Motors stopped by the kill switch",
+                             "actuator_armed.manual_lockdown turned true: the kill switch stopped the motors"),
+                            ("lockdown", "Motors locked down by PX4",
+                             "actuator_armed.lockdown turned true: PX4 stopped the motors (failure detector, "
+                             "flight termination or a lockdown command)")):
+        if key not in aa:
+            continue
+        v = aa[key].astype(bool)
+        for i in _rising(v):
+            ti = float(t[i])
+            if not _inside(ti, ctx.armed):
+                continue
+            air = _inside(ti, ctx.airborne) if ctx.airborne_source else None
+            out.append(Finding("critical" if air or air is None else "warning", "lockdown", ti, title,
+                               why + (" while airborne" if air else ""), "px4",
+                               source=f"actuator_armed.{key}"))
     return out, None
 
 
@@ -683,6 +817,7 @@ CHECKS: List[Tuple[str, CheckFn]] = [
     ("gps", check_gps),
     ("motors", check_motors),
     ("attitude", check_attitude),
+    ("lockdown", check_lockdown),
     ("free fall", check_freefall),
     ("logging", check_dropouts),
 ]

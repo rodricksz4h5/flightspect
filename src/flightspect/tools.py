@@ -15,6 +15,7 @@ from . import core, paths
 from .paths import FlightSpectError, clean_path, text
 
 PathCheck = Callable[[str], None]
+MAX_ERROR_CHARS = 2000
 
 _PATH = {"type": "string", "description": "PX4 flight log (.ulg)."}
 _START = {"type": "number", "description": "Start of the window, in seconds from the start of the log."}
@@ -229,13 +230,16 @@ def call(name: str, args: Dict[str, Any], check_read: Optional[PathCheck] = None
     """
     try:
         result = _call(name, args, check_read, check_write)
-    except FlightSpectError:
+        size = len(json.dumps(result, allow_nan=False))
+    except FlightSpectError as exc:
+        message = str(exc)
+        if len(message) > MAX_ERROR_CHARS:
+            raise FlightSpectError(message[:MAX_ERROR_CHARS] + f"... ({len(message):,} characters)") from None
         raise
     except MemoryError:
         raise FlightSpectError("Out of memory reading the log; ask for fewer topics or a smaller window") from None
     except Exception as exc:  # a bug: say what kind, never the message, which could quote a file
         raise FlightSpectError(f"flightspect failed unexpectedly ({type(exc).__name__}); please report it") from None
-    size = len(json.dumps(result, allow_nan=False))
     if size > core.MAX_RESULT_CHARS:
         raise FlightSpectError(f"The result is {size:,} characters, over the {core.MAX_RESULT_CHARS:,} limit; "
                                "ask for fewer fields, topics or points, or a smaller page")

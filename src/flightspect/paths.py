@@ -73,6 +73,8 @@ def clean_path(raw: Any, name: str = "path") -> str:
     if os.name == "nt" and _NT_NAMESPACE.match(path):
         raise FlightSpectError(f"Refusing {text(path)}: device and namespace paths are not files")
     path = os.path.abspath(path)  # a relative path inside a network folder becomes a network path here
+    if os.name == "nt" and ":" in os.path.splitdrive(path)[1]:
+        raise FlightSpectError(f"Refusing {text(path)}: alternate data streams (name:stream) are not files")
     refusal = _unc_refusal(path)
     if refusal:
         raise FlightSpectError(refusal)
@@ -116,6 +118,11 @@ def admit_output(raw: Any, sources: tuple, overwrite: bool, suffixes: tuple, nam
             raise FlightSpectError(f"{name} is a file being read")
         if not overwrite:
             raise FlightSpectError(f"{text(path)} exists; pass overwrite=true to replace it")
+        real = os.path.realpath(path)
+        if not real.lower().endswith(suffixes):
+            # an 8.3 short name (NOTES~1.CSV) can stand for a file with another suffix
+            raise FlightSpectError(f"{name}: {text(path)} is another name for {text(real)}, which does not "
+                                   f"end in {' or '.join(suffixes)}")
     return path
 
 
@@ -152,11 +159,15 @@ def _check_links(path: str) -> None:
 
 
 def _check_links_nt(path: str, depth: int) -> None:
+    drive, rest = os.path.splitdrive(path)
+    _walk_nt(path, drive + "\\", [p for p in re.split(r"[\\/]+", rest) if p], depth)
+
+
+def _walk_nt(path: str, root: str, parts: list, depth: int) -> None:
+    """Check each component below ``root`` for links, following each link's target."""
     if depth > MAX_LINK_DEPTH:
         raise FlightSpectError(f"Refusing {text(path)}: too many links")
-    drive, rest = os.path.splitdrive(path)
-    parts = [p for p in re.split(r"[\\/]+", rest) if p]
-    current = drive + "\\"
+    current = root
     for i, part in enumerate(parts):
         current = os.path.join(current, part)
         try:
@@ -176,7 +187,11 @@ def _check_links_nt(path: str, depth: int) -> None:
         if target[:4].upper() == "UNC\\":
             target = "\\\\" + target[4:]
         elif target[:7].lower() == "volume{":
-            return  # a mounted local volume
+            # a mounted local volume: keep checking inside it, from its \\?\Volume{...}\ root
+            vol, _, inside = target.partition("\\")
+            rest = [p for p in re.split(r"[\\/]+", inside) if p] + list(parts[i + 1:])
+            _walk_nt(path, "\\\\?\\" + vol + "\\", rest, depth + 1)
+            return
         if not os.path.isabs(target):
             target = os.path.join(os.path.dirname(current), target)
         target = os.path.abspath(target)

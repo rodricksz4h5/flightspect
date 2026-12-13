@@ -49,8 +49,9 @@ def test_flags_only_count_while_armed(tmp_path):
 
 
 @pytest.mark.parametrize("release, code, reason", [
-    (V1_14, 9, "kill switch"),          # tables up to 1.16
-    (0x011100FF, 8, "kill switch"),     # renumbered after 1.16
+    (V1_14, 9, "kill switch"),          # tables up to 1.17
+    (0x011100FF, 9, "kill switch"),     # 1.17.0 still has the old numbering
+    (0x011200FF, 8, "kill switch"),     # renumbered in 1.18
     (V1_14, 11, "failure detector"),
 ])
 def test_forced_disarm_reason_follows_the_release(tmp_path, release, code, reason):
@@ -65,7 +66,10 @@ def test_forced_disarm_reason_follows_the_release(tmp_path, release, code, reaso
 def test_unknown_release_does_not_guess_the_disarm_reason():
     name, forced = px4.disarm_reason(8, None)
     assert "or" in name and forced is False
-    assert px4.disarm_reason(8, (1, 14, 0, "release"))[0] != px4.disarm_reason(8, (1, 17, 0, "release"))[0]
+    assert px4.disarm_reason(8, (1, 17, 0, "release")) == ("auto-disarm before takeoff", False)
+    assert px4.disarm_reason(8, (1, 18, 0, "release")) == ("kill switch", True)
+    name, forced = px4.disarm_reason(8, (1, 17, 0, "dev"))
+    assert "development build" in name and forced is False
 
 
 def test_failure_detector_edges_are_grouped(tmp_path):
@@ -187,3 +191,107 @@ def test_attitude_tracking_only_where_an_attitude_is_commanded(tmp_path):
     assert "Attitude did not follow its setpoint" not in titles(r)
     r = run(flight(tmp_path / "vtol.ulg", att=_tilted, status=lambda t: dict(is_vtol=True)))
     assert "Attitude did not follow its setpoint" not in titles(r)
+
+
+def test_nav_state_names_follow_the_release():
+    assert px4.nav_state(8, (1, 13, 3, "release")) == "Land (engine failure)"
+    assert px4.nav_state(8, (1, 18, 0, "release")) == "Altitude Cruise"
+    assert px4.nav_state(8, (1, 15, 0, "release")) == "nav_state 8"
+    assert px4.nav_state(6, None).startswith("nav_state 6 (")
+    assert px4.nav_state(2, None) == "Position"
+
+
+def test_tracking_error_wraps_and_reads_q_d(tmp_path):
+    """1.16 logs carry only q_d; a yaw-free 179 deg vs -179 deg roll is 2 deg apart, not 358."""
+    from ulogw import ATT, BATT, LAND, STATUS
+    w = Writer()
+    w.info("ver_sw_release", 0x011000FF).param("FD_FAIL_R", 0).param("FD_FAIL_P", 0).param("MAV_TYPE", 2)
+    w.topic("vehicle_status", STATUS)
+    w.topic("vehicle_land_detected", LAND)
+    w.topic("vehicle_attitude", ATT)
+    w.topic("vehicle_attitude_setpoint", [("float[4]", "q_d")])
+    def q(deg):
+        a = math.radians(deg)
+        return [math.cos(a / 2), math.sin(a / 2), 0.0, 0.0]
+    for t in frange(0, 20, 0.1):
+        w.data("vehicle_status", t, arming_state=2, nav_state=2, vehicle_type=1)
+        w.data("vehicle_land_detected", t, landed=False)
+        w.data("vehicle_attitude", t, q=q(179) if t < 10 else q(40))
+        w.data("vehicle_attitude_setpoint", t, q_d=q(-179) if t < 10 else q(0))
+    r = run(w.save(tmp_path / "wrap.ulg"))
+    f = [f for f in r["findings"] if f["title"] == "Attitude did not follow its setpoint"]
+    assert len(f) == 1 and f[0]["t"] >= 10 and "peak 40" in f[0]["detail"]
+
+
+def test_unknown_vehicle_type_falls_back_to_system_type(tmp_path):
+    p = flight(tmp_path / "sitl.ulg", status=lambda t: dict(vehicle_type=0),
+               motors=lambda t, air: {"control": [1.0, 0.5, 0.5, 0.5] + [math.nan] * 8} if air and 20 <= t < 23 else None)
+    r = run(p)
+    assert "motors" not in r["skipped_checks"] and "Motor 1 saturated at maximum" in titles(r)
+
+
+def _pwm_flight(path, params, instance=0, top=1949):
+    """A 1.12-style log: actuator_outputs PWM on the given instance; motor 1 pinned at top."""
+    from ulogw import LAND, STATUS
+    w = Writer()
+    w.info("ver_sw_release", 0x010C03FF).param("MAV_TYPE", 2)
+    for k, v in params.items():
+        w.param(k, v)
+    w.topic("vehicle_status", STATUS)
+    w.topic("vehicle_land_detected", LAND)
+    if instance:
+        w.topic("actuator_outputs", [("uint32_t", "noutputs"), ("float[16]", "output")], 0)
+    w.topic("actuator_outputs", [("uint32_t", "noutputs"), ("float[16]", "output")], instance)
+    for t in frange(0, 30, 0.1):
+        air = 2 <= t < 28
+        w.data("vehicle_status", t, arming_state=2, vehicle_type=1)
+        w.data("vehicle_land_detected", t, landed=not air)
+        out = [1500.0 + 10 * math.sin(t * 7 + k) for k in range(4)] + [0.0] * 12
+        if 10 <= t < 13:
+            out[0] = top
+        if instance:
+            w.data("actuator_outputs", t, 0, noutputs=0, output=[0.0] * 16)
+        w.data("actuator_outputs", t, instance, noutputs=4, output=out)
+    return w.save(path)
+
+
+def test_pwm_range_from_pwm_main_max_and_second_instance(tmp_path):
+    r = run(_pwm_flight(tmp_path / "a.ulg", {"PWM_MAIN_MAX": 1950, "PWM_MAIN_MIN": 1075}))
+    f = [f for f in r["findings"] if f["category"] == "motors"]
+    assert [x["title"] for x in f] == ["Motor 1 saturated at maximum"] and "PWM_MAIN_MIN/PWM_MAIN_MAX" in f[0]["source"]
+    r = run(_pwm_flight(tmp_path / "b.ulg", {"PWM_MAIN_MAX": 1950, "PWM_MAIN_MIN": 1075}, instance=1))
+    assert "Motor 1 saturated at maximum" in titles(r)
+    r = run(_pwm_flight(tmp_path / "c.ulg", {"PWM_MAIN_MAX": 2000, "PWM_MAIN_MIN": 1000}))
+    assert not any(f["category"] == "motors" for f in r["findings"])
+
+
+def test_clipping_counted_from_imu_status_totals(tmp_path):
+    def extra(w, t):
+        if t == 0.0:
+            w.topic("vehicle_imu_status", [("uint32_t[3]", "accel_clipping")])
+        n = 0 if t < 20 else int((t - 20) * 100)
+        w.data("vehicle_imu_status", t, accel_clipping=[0, 0, n])
+    r = run(flight(tmp_path / "clip.ulg", extra=extra))
+    f = next(f for f in r["findings"] if "clipping" in f["title"])
+    # 10 per 0.1 s from t=20.1 until landing at 55
+    assert 20.0 < f["t"] <= 20.15 and f["title"].endswith(": 3500 clip events")
+
+
+def test_kill_switch_lockdown_is_reported_when_it_happens(tmp_path):
+    def extra(w, t):
+        if t == 0.0:
+            w.topic("actuator_armed", [("bool", "armed"), ("bool", "lockdown"), ("bool", "manual_lockdown")])
+        w.data("actuator_armed", t, armed=True, manual_lockdown=t >= 30)
+    r = run(flight(tmp_path / "kill.ulg", landing=None, disarm=35.0, extra=extra), "critical")
+    first = r["findings"][0]
+    assert first["title"] == "Motors stopped by the kill switch" and first["t"] == 30
+
+
+def test_fault_bits_are_named(tmp_path):
+    def extra(w, t):
+        if t == 0.0:
+            w.topic("estimator_status", [("uint32_t", "filter_fault_flags")])
+        w.data("estimator_status", t, filter_fault_flags=(1 << 17) if t >= 20 else 0)
+    r = run(flight(tmp_path / "ekf.ulg", extra=extra))
+    f = next(f for f in r["findings"] if f["category"] == "estimator")
+    assert f["title"] == "EKF fault: delta-velocity clipping" and f["severity"] == "warning"

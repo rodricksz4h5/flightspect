@@ -40,7 +40,7 @@ that had lost its propeller.
 
 | Tool | What it returns |
 |---|---|
-| `ulog_check` | Findings with a time, severity, evidence and basis (below). Checks: failsafes and their causes (RC or data link lost, low battery, geofence, ...), flight termination, PX4's failure detector, disarming in the air or by kill switch, a log that ends in flight, free fall, battery warnings and disconnection, vibration and accelerometer clipping, EKF faults and rejected measurements, GPS loss, one motor saturated while the others are not, attitude beyond the failure detector's limit or away from its setpoint, logger dropouts, and the errors PX4 logged. Checks the log has no data for are listed in `skipped_checks` with the reason. |
+| `ulog_check` | Findings with a time, severity, evidence and basis (below). Checks: failsafes and their causes (RC or data link lost, low battery, geofence, ...), flight termination, PX4's failure detector, motors stopped by the kill switch or PX4's lockdown, disarming in the air, a log that ends in flight, free fall, battery warnings and disconnection, vibration and accelerometer clipping, EKF faults (by name) and rejected measurements, GPS loss, one motor saturated while the others are not, attitude beyond the failure detector's limit or away from its setpoint, logger dropouts, and the errors PX4 logged. Checks the log has no data for are listed in `skipped_checks` with the reason. |
 | `ulog_info` | The vehicle, hardware and firmware, UTC start time, each flight (armed, takeoff, landing), the flight-mode timeline, PX4's logged errors and warnings and its events (decoded with the definitions the log carries), logger dropouts, and every topic with its sample count and rate, paged. With `params`, the parameters whose names contain that text and any changed in flight. |
 | `ulog_stats` | Over every sample of up to 20 topics: per field the min and max with their times, mean, standard deviation, number of changes and the longest run of one value; per topic the sample period and its largest gaps. Optionally within a time window. |
 | `ulog_read` | One topic's fields as `[t, value]` points, at most `max_points` per field (default 500, fewer when many fields are read). Longer windows keep the lowest and highest value of each bucket, so spikes survive (`minmax`), or every k-th value (`decimate`). |
@@ -56,17 +56,24 @@ of a topic is named `sensor_accel:1`; fields are named as pyulog names them (`xy
 | `px4` | PX4 itself flagged it: a failsafe, the failure detector, a disarm reason, an estimator flag, a logged error. |
 | `px4-param` | A limit taken from the vehicle's own parameters, for example roll beyond `FD_FAIL_R`. |
 | `flight-review` | Flight Review's limit: vibration (`accel_vibration_metric`) above 4.9 m/s² is a warning and above 9.8 m/s² critical, for PX4 1.13 and later. |
-| `flightspect` | A limit chosen here, stated in the detail: one motor at 99% or more for 1 s while the others average below 80%; attitude more than 20° from its setpoint for 1 s (multicopters, not in Acro). |
+| `flightspect` | A limit chosen here, stated in the detail: one motor at 99% or more for 1 s while the others average below 80%; attitude more than 20° from its setpoint for 1 s (multicopters, not in Acro; from PX4 1.16 the setpoint is read from its quaternion). |
 | `measured` | A value from the log with no judgement, such as the lowest battery voltage. |
 
 `first_anomaly_while_armed` is the earliest warning or critical finding while armed, usually
 the place to start reading. Repeated findings (the failure detector toggling, say) are
 reported once with a count and their first times.
 
-PX4 has renumbered some of the values it logs. Disarm reasons are read with the table of the
-log's firmware (they changed after 1.16), as are the failure-detector bits (1.13 and 1.14
-differ). A log without a firmware release says which readings are possible instead of
-picking one.
+PX4 has renumbered some of the values it logs. Disarm reasons (renumbered in 1.18),
+failure-detector bits (1.13 and 1.14 differ), flight-mode numbers PX4 reused, and failsafe
+flags it renamed are read with the tables of the log's firmware, taken from PX4's message
+definitions on each release tag. A log without a firmware release says which readings are
+possible instead of picking one.
+
+Motor outputs come from `actuator_motors` (PX4 1.14 and later) or from the `actuator_outputs`
+instance that drives the motors, scaled by the PWM limits in force for that firmware
+(`PWM_MAIN_MINn/MAXn` with control allocation, otherwise `PWM_MAIN_MIN/MAX` or
+`PWM_MIN/MAX`). Accelerometer clipping is counted from `vehicle_imu_status`'s running totals,
+not from the 1 Hz `sensor_accel` samples.
 
 ## Install
 
@@ -128,15 +135,23 @@ flightspect.read("flight.ulg", "vehicle_attitude", fields=["q[0]"], max_points=2
 
 Every result is size-capped: 100 topics per `ulog_info` page (up to 1000), 50 listed errors
 and warnings (up to 200), 200 mode changes, 500 parameters, 20 topics and 64 fields per call,
-5000 points per field (8000 over all fields by default, 40,000 at most) and 1,000,000
-characters per result. `ulog_export` stops at `max_rows` (default 1,000,000) or after 600
-seconds and says so. Logs up to 2 GiB are read; embedded event definitions are decompressed
-up to 32 MiB.
+5000 points per field (8000 over all fields by default, 40,000 at most), 50 distinct logged
+messages as `ulog_check` findings (the rest counted), 1,000,000 characters per result and
+2000 per error. `ulog_export` stops at `max_rows` (default 1,000,000), at 4 GiB, or after
+600 seconds, and says so. Logs up to 2 GiB are read.
 
-pyulog reads a log into memory. On a laptop CPU (i7-1260P), a 290 MB log takes 8 seconds and
-390 MB of memory for `ulog_info`, which reads every topic, and 6 seconds and 80 MB for
-`ulog_check`, which reads only the topics it uses; `ulog_stats`, `ulog_read` and
-`ulog_export` read only the topics asked for.
+pyulog reads a log into memory, so before it runs flightspect walks the file's message
+headers once and refuses files that would make pyulog's memory or time unbounded: a topic
+layout that expands past 20,000 fields through nested types, or more than 100,000 records
+of one kind pyulog handles one at a time (unknown types, data without a subscription,
+logger dropouts, text messages). Real PX4 logs have a few hundred fields per topic and
+thousands of such records at most. Embedded event definitions are decompressed up to 4 MiB
+and 200,000 JSON arrays and objects (PX4's own: 160 kB and about 1,500).
+
+On a laptop CPU (i7-1260P), a 290 MB log takes about 14 seconds and 390 MB of memory for
+`ulog_info`, which reads every topic, and 12 seconds and 80 MB for `ulog_check`, which reads
+only the topics it uses; `ulog_stats`, `ulog_read` and `ulog_export` read only the topics
+asked for.
 
 A log cut off by a crash or power loss is read up to the cut and marked `truncated`; a log
 with damaged bytes is read past them where pyulog can resynchronise and marked `corrupt`.
@@ -148,7 +163,9 @@ export ran), and never the log it reads. Field names that start with `=`, `+`, `
 tab or a carriage return get a leading `'`, so a spreadsheet shows them as text.
 
 What flightspect cannot see: a crash whose cause left no trace in the log (no flag, no
-saturation, no attitude excursion), or a cause outside the logged topics. Findings are
+saturation, no attitude excursion), or a cause outside the logged topics. Before PX4 1.14,
+DShot and UAVCAN motor outputs are not in PWM units, so the motor check does not apply to
+them. Findings are
 evidence to read, not a verdict, and the `flightspect`-basis limits are heuristics.
 
 ## Network paths (Windows)
@@ -156,7 +173,9 @@ evidence to read, not a verdict, and the `flightspect`-basis limits are heuristi
 Opening a path on a network server (`\\server\share\...`) makes Windows sign in to that
 server with your credentials, so a path that came from a prompt could hand them to a
 stranger. The MCP server, the Hermes plugin and the Python API therefore refuse network
-paths unless the server is listed in `FLIGHTSPECT_UNC_HOSTS`. The same applies to a local
+paths unless the server is listed in `FLIGHTSPECT_UNC_HOSTS`. Alternate data streams
+(`file:stream`) are refused, and an export may not replace a file through an 8.3 short name
+that stands for a file with another suffix. The same applies to a local
 symbolic link or junction that leads to a share; links are read without being followed, so
 Windows does not connect while the path is checked. To allow your servers:
 
@@ -178,17 +197,21 @@ Mapped drive letters such as `Z:\Logs` are ordinary paths and always work, and t
   flag raised on the ground, tracking error in Acro or on a VTOL).
 - **pyulog as the oracle** on its own test logs: topic and sample counts, parameters, and
   statistics, extremes and exported rows against direct numpy computations.
-- **Damaged files**: the same log cut at 29 offsets and with random bytes overwritten twelve
-  times; every call returns a result or a stated refusal, and nothing pyulog prints reaches
-  standard output (where it would corrupt the MCP stream).
+- **Damaged and hostile files**: the same log cut at 29 offsets and with random bytes
+  overwritten twelve times; files of a few hundred bytes whose nested topic layouts would
+  need gigabytes; floods of unknown, dropout and orphan records; compressed event
+  definitions that would inflate into millions of objects; non-finite values in the header;
+  and thousands of distinct error messages. Every call returns a result or a stated
+  refusal, and nothing pyulog prints reaches standard output (where it would corrupt the
+  MCP stream), also when several calls parse at once.
 - **Public flight logs**: 36 logs from [PX4 Flight Review](https://review.px4.io) chosen by
   their pilots' descriptions (firmware 1.7 to 1.16, quad, hexa, octo, fixed wing and VTOL).
   Not included here.
 
   | Logs | With a critical finding | With a `flightspect`-basis finding |
   |---|---|---|
-  | 12 described as hardware or software crashes | 11 | 7 |
-  | 5 described as pilot crashes (one never armed) | 3 | 2 |
+  | 12 described as hardware or software crashes | 11 | 8 |
+  | 5 described as pilot crashes (one never armed) | 3 | 3 |
   | 9 not described as crashes | 2: a log ending in flight (PX4's land detector), and vibration in Flight Review's red band on a flight its pilot titled "Altitude Instability" | 0 |
 
   The crash without a critical finding ("Flight 2 (Crash)", 1.13.3) has no flag, saturation
