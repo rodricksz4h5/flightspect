@@ -196,6 +196,8 @@ def test_attitude_tracking_only_where_an_attitude_is_commanded(tmp_path):
 def test_nav_state_names_follow_the_release():
     assert px4.nav_state(8, (1, 13, 3, "release")) == "Land (engine failure)"
     assert px4.nav_state(8, (1, 18, 0, "release")) == "Altitude Cruise"
+    assert px4.nav_state(8, (1, 17, 0, "release")) == "Altitude Cruise"
+    assert px4.nav_state(8, (1, 16, 0, "release")) == "nav_state 8"
     assert px4.nav_state(8, (1, 15, 0, "release")) == "nav_state 8"
     assert px4.nav_state(6, None).startswith("nav_state 6 (")
     assert px4.nav_state(2, None) == "Position"
@@ -295,3 +297,28 @@ def test_fault_bits_are_named(tmp_path):
     r = run(flight(tmp_path / "ekf.ulg", extra=extra))
     f = next(f for f in r["findings"] if f["category"] == "estimator")
     assert f["title"] == "EKF fault: delta-velocity clipping" and f["severity"] == "warning"
+
+
+def test_fault_already_set_at_arming_is_reported(tmp_path):
+    def extra(w, t):
+        if t == 0.0:
+            w.topic("estimator_status", [("uint32_t", "filter_fault_flags")])
+        w.data("estimator_status", t, filter_fault_flags=1 if t >= 0.5 else 0)
+    r = run(flight(tmp_path / "pre.ulg", extra=extra))
+    f = next(f for f in r["findings"] if f["category"] == "estimator")
+    assert f["t"] == 1 and f["title"] == "EKF fault: numerical error fusing magnetometer X"
+
+
+def test_pwm_limits_by_era(tmp_path):
+    # 1.13 without control allocation: PWM_MAIN_MAXn are inactive allocation parameters
+    p = _pwm_flight(tmp_path / "a.ulg", {"PWM_MAIN_MAX": 1950, "PWM_MAIN_MIN": 1075, "PWM_MAIN_MAX1": 2000,
+                                         "SYS_CTRL_ALLOC": 0})
+    import struct as _s
+    data = bytearray(open(p, "rb").read())
+    i = data.index(_s.pack("<I", 0x010C03FF))
+    data[i:i + 4] = _s.pack("<I", 0x010D03FF)   # make it 1.13.3
+    open(p, "wb").write(bytes(data))
+    assert "Motor 1 saturated at maximum" in titles(run(p))
+    # 1.12: a per-channel maximum above 0 overrides the global one
+    p = _pwm_flight(tmp_path / "b.ulg", {"PWM_MAIN_MAX": 2000, "PWM_MAIN_MIN": 1000, "PWM_MAIN_MAX1": 1950})
+    assert "Motor 1 saturated at maximum" in titles(run(p))

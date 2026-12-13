@@ -142,15 +142,16 @@ messages as `ulog_check` findings (the rest counted), 1,000,000 characters per r
 
 pyulog reads a log into memory, so before it runs flightspect walks the file's message
 headers once and refuses files that would make pyulog's memory or time unbounded: a topic
-layout that expands past 20,000 fields through nested types, or more than 100,000 records
-of one kind pyulog handles one at a time (unknown types, data without a subscription,
-logger dropouts, text messages). Real PX4 logs have a few hundred fields per topic and
-thousands of such records at most. Embedded event definitions are decompressed up to 4 MiB
+layout that expands past 20,000 fields through nested types, more than 100,000 records of
+an unknown type or data without a subscription, more than 1,000,000 logger dropouts or
+text messages, or more than 1 MiB of bytes that are not messages (pyulog steps through
+those one byte at a time). Real PX4 logs have a few hundred fields per topic and thousands
+of such records at most. The walk takes about 2 seconds on a 290 MB log. Embedded event definitions are decompressed up to 4 MiB
 and 200,000 JSON arrays and objects (PX4's own: 160 kB and about 1,500).
 
-On a laptop CPU (i7-1260P), a 290 MB log takes about 14 seconds and 390 MB of memory for
-`ulog_info`, which reads every topic, and 12 seconds and 80 MB for `ulog_check`, which reads
-only the topics it uses; `ulog_stats`, `ulog_read` and `ulog_export` read only the topics
+On a laptop CPU (i7-1260P), a 290 MB log takes 14 to 20 seconds and 390 MB of memory for
+`ulog_info`, which reads every topic, and 12 to 15 seconds and 80 MB for `ulog_check`, which
+reads only the topics it uses; calls on different logs run in parallel; `ulog_stats`, `ulog_read` and `ulog_export` read only the topics
 asked for.
 
 A log cut off by a crash or power loss is read up to the cut and marked `truncated`; a log

@@ -10,6 +10,7 @@ decompression bounded and never a download of default definitions.
 from __future__ import annotations
 
 import contextlib
+import sys
 import threading
 import json
 import lzma
@@ -25,7 +26,11 @@ MAX_FILE_BYTES = 2 * 1024 ** 3        # larger logs are refused
 MAX_EVENT_METADATA_BYTES = 4 * 1024 ** 2   # embedded event definitions, after decompression
 MAX_EVENT_METADATA_NODES = 200_000         # JSON arrays and objects in them (PX4's own: about 10,000)
 MAX_FORMAT_FIELDS = 20_000   # scalar fields one topic format may expand to (PX4's largest: a few hundred)
-MAX_ODD_RECORDS = 100_000    # unknown-type, orphan-data, dropout or logged-text records each
+MAX_ODD_RECORDS = 100_000    # unknown-type or orphan-data records (pyulog warns on each)
+MAX_DAMAGED_BYTES = 1024 ** 2  # bytes that are not a message (pyulog steps through them one by one)
+_ODD_LIMITS = {"records of unknown types": MAX_ODD_RECORDS,
+               "data records without a subscription": MAX_ODD_RECORDS,
+               "logger dropout records": 1_000_000, "logged text messages": 1_000_000}
 SUFFIXES = (".ulg",)
 UNDEFINED_EVENT = "[event"  # text of an event the log carries no definition for
 
@@ -43,15 +48,54 @@ class _Discard:
         pass
 
 
-_QUIET_LOCK = threading.RLock()
+class _ThreadQuiet:
+    """Stands in for sys.stdout while any thread is parsing: drops what quiet threads print
+    and passes everything else to the stdout it replaced."""
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+
+    def write(self, s: str) -> int:
+        if getattr(_STATE, "depth", 0):
+            return len(s)
+        return self._real.write(s)
+
+    def flush(self) -> None:
+        if not getattr(_STATE, "depth", 0):
+            self._real.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+_STATE = threading.local()
+_SWAP_LOCK = threading.Lock()   # held only to swap sys.stdout, never while parsing
+_users = 0
+_saved: Any = None
 
 
 @contextlib.contextmanager
 def _quiet():
-    """Discard what pyulog prints. sys.stdout is process-wide, so the redirect is held under
-    a lock: two threads parsing at once would otherwise restore it under each other."""
-    with _QUIET_LOCK, contextlib.redirect_stdout(_Discard()):  # type: ignore[type-var]
+    """Discard what pyulog prints in this thread. sys.stdout is process-wide, so it is
+    swapped once for all parsing threads (counted) and restored when the last one ends;
+    other threads keep printing through it, and parses run in parallel."""
+    global _users, _saved
+    with _SWAP_LOCK:
+        if _users == 0:
+            _saved = sys.stdout
+            sys.stdout = _ThreadQuiet(_saved)
+        _users += 1
+    _STATE.depth = getattr(_STATE, "depth", 0) + 1
+    try:
         yield
+    finally:
+        _STATE.depth -= 1
+        with _SWAP_LOCK:
+            _users -= 1
+            if _users == 0:
+                if isinstance(sys.stdout, _ThreadQuiet):
+                    sys.stdout = _saved
+                _saved = None
 
 
 @dataclass
@@ -268,8 +312,10 @@ def _format_fields(formats: Dict[str, List[Tuple[str, int]]]) -> Tuple[Optional[
     def count(name: str, depth: int) -> int:
         if name in memo:
             return memo[name]
-        if depth > 32 or name not in formats:
+        if name not in formats:
             return 1
+        if depth > 32:
+            return MAX_FORMAT_FIELDS + 1  # deeper nesting than any PX4 topic: too many
         memo[name] = MAX_FORMAT_FIELDS + 1  # a cycle counts as too many
         total = 0
         for base, n in formats[name]:
@@ -313,17 +359,19 @@ def _scan(path: str, size: int) -> _Scan:
     """One pass over the 3-byte message headers before pyulog reads the file.
 
     Refuses what would make pyulog take unbounded memory or time: topic formats that expand
-    past MAX_FORMAT_FIELDS through nested types, and more than MAX_ODD_RECORDS records of
-    one kind pyulog handles one by one in Python. Also tells whether the last message is cut
-    short (the logger stopped mid-write, as in a crash); a file with appended data or damage
-    in the middle is not judged on that.
+    past MAX_FORMAT_FIELDS through nested types, more records of one kind than _ODD_LIMITS
+    allows (kinds pyulog handles one by one in Python), and more than MAX_DAMAGED_BYTES of
+    bytes that are not a message (pyulog steps through those one byte at a time, as this
+    scan does). Also tells whether the last message is cut short (the logger stopped
+    mid-write, as in a crash); a file with appended data or damage is not judged on that.
     """
     chunk = 1 << 20
     out = _Scan()
     formats: Dict[str, List[Tuple[str, int]]] = {}
     subscribed = set()
-    odd = {"records of unknown types": 0, "data records without a subscription": 0,
-           "logger dropout records": 0, "logged text messages": 0}
+    unknown = orphan = drops = texts = damaged = 0
+    judge = True          # whether the truncation verdict means anything
+    definitions = True    # pyulog reads formats only before the first subscription or text
     try:
         with open(path, "rb") as f:
             head = f.read(16)
@@ -332,48 +380,64 @@ def _scan(path: str, size: int) -> _Scan:
             pos = 16
             buf = b""
             buf_at = pos   # file offset of buf[0]
+            buf_len = 0
             while True:
                 rel = pos - buf_at
-                if rel + 3 > len(buf):
+                if rel + 5 > buf_len:     # a header and a data record's msg_id
                     f.seek(pos)
                     buf = f.read(chunk)
                     buf_at = pos
+                    buf_len = len(buf)
                     rel = 0
-                    if len(buf) == 0:
+                    if buf_len == 0:
                         break                 # ended exactly at a message boundary
-                    if len(buf) < 3:
-                        out.truncated = True  # a header cut short
+                    if buf_len < 3:
+                        out.truncated = judge  # a header cut short
                         break
-                n = buf[rel] | (buf[rel + 1] << 8)
                 kind = buf[rel + 2]
-                if not (0x41 <= kind <= 0x5A):    # not 'A'..'Z': damage; pyulog resynchronises
-                    break
+                if not 0x41 <= kind <= 0x5A:  # not 'A'..'Z': damage
+                    judge = False
+                    damaged += 1
+                    if damaged > MAX_DAMAGED_BYTES:
+                        out.refusal = (f"more than {MAX_DAMAGED_BYTES // 1024 ** 2} MiB of it is not ULog "
+                                       "messages")
+                        return out
+                    pos += 1
+                    continue
+                n = buf[rel] | (buf[rel + 1] << 8)
                 if pos + 3 + n > size:
-                    out.truncated = True
+                    out.truncated = judge
                     break
-                if kind in (0x46, 0x41, 0x44, 0x42) and rel + 3 + n > len(buf):
-                    f.seek(pos)                   # the body runs past the buffer: refill
-                    buf = f.read(chunk)
-                    buf_at = pos
-                    rel = 0
-                body = buf[rel + 3:rel + 3 + n]
-                if kind == 0x42 and pos == 16 and len(body) >= 9 and body[8] & 1:
-                    break                         # appended data: not judged past here
-                if kind == 0x46:                  # 'F' format definition
-                    parsed = _parse_format(body)
-                    if parsed:
-                        formats[parsed[0]] = parsed[1]
-                elif kind == 0x41 and len(body) >= 3:   # 'A' subscription
-                    subscribed.add(body[1] | (body[2] << 8))
-                elif kind == 0x44:                # 'D' data
-                    if len(body) >= 2 and (body[0] | (body[1] << 8)) not in subscribed:
-                        odd["data records without a subscription"] += 1
+                if kind == 0x44:              # 'D' data: the commonest record, kept cheap
+                    if rel + 5 <= buf_len and (buf[rel + 3] | (buf[rel + 4] << 8)) not in subscribed:
+                        orphan += 1
+                    definitions = False
+                elif kind in (0x46, 0x41, 0x42):
+                    if rel + 3 + n > buf_len:
+                        f.seek(pos)           # the body runs past the buffer: refill
+                        buf = f.read(chunk)
+                        buf_at = pos
+                        buf_len = len(buf)
+                        rel = 0
+                    body = buf[rel + 3:rel + 3 + n]
+                    if kind == 0x46:
+                        if definitions:
+                            parsed = _parse_format(body)
+                            if parsed:
+                                formats[parsed[0]] = parsed[1]
+                    elif kind == 0x41:
+                        definitions = False
+                        if len(body) >= 3:
+                            subscribed.add(body[1] | (body[2] << 8))
+                    elif pos == 16 and len(body) >= 9 and body[8] & 1:
+                        judge = False         # appended data: keep counting, do not judge the end
                 elif kind == 0x4F:
-                    odd["logger dropout records"] += 1
-                elif kind in (0x4C, 0x43):
-                    odd["logged text messages"] += 1
+                    drops += 1
+                elif kind == 0x4C or kind == 0x43:
+                    texts += 1
+                    definitions = False
                 elif kind not in _KNOWN:
-                    odd["records of unknown types"] += 1
+                    unknown += 1
                 pos += 3 + n
     except OSError:
         return out
@@ -382,8 +446,10 @@ def _scan(path: str, size: int) -> _Scan:
         out.refusal = (f"topic format {text(worst)!r} expands to more than {MAX_FORMAT_FIELDS:,} fields "
                        "(PX4's largest have a few hundred)")
         return out
-    for what, count in odd.items():
-        if count > MAX_ODD_RECORDS:
-            out.refusal = f"it holds more than {MAX_ODD_RECORDS:,} {what} (a PX4 log has at most thousands)"
+    for what, count in (("records of unknown types", unknown), ("data records without a subscription", orphan),
+                        ("logger dropout records", drops), ("logged text messages", texts)):
+        if count > _ODD_LIMITS[what]:
+            out.refusal = (f"it holds more than {_ODD_LIMITS[what]:,} {what} (a PX4 log has at most "
+                           "thousands)")
             return out
     return out

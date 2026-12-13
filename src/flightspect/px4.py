@@ -25,7 +25,7 @@ NAV_STATES: Dict[int, str] = {
 _NAV_BY_RELEASE: Dict[int, List[Tuple[int, int, str]]] = {
     6: [(0, 10, "RC Recovery"), (15, 99, "Position (Slow)")],
     7: [(0, 10, "Return to GPS-denied (RTGS)")],
-    8: [(0, 13, "Land (engine failure)"), (18, 99, "Altitude Cruise")],
+    8: [(0, 13, "Land (engine failure)"), (17, 99, "Altitude Cruise")],
     9: [(0, 12, "Land (GPS failure)")],
     16: [(0, 11, "Rattitude")],
     22: [(13, 99, "VTOL Takeoff")],
@@ -111,7 +111,7 @@ def failure_bits(value: int, release: Release) -> List[str]:
 # 6 and 7 only on main after 1.18.
 BATTERY_WARNINGS: Dict[int, str] = {0: "none", 1: "low", 2: "critical", 3: "emergency", 4: "failed",
                                     6: "unhealthy", 7: "charging", 10: "over-temperature"}
-BATTERY_WARNING_SEVERITY: Dict[int, str] = {1: "warning", 6: "warning", 10: "warning"}  # others critical
+BATTERY_WARNING_SEVERITY: Dict[int, str] = {1: "warning", 6: "warning", 7: "info", 10: "warning"}  # 7 charging; others critical
 
 # The failure_detector_status topic (from 1.14) names its flags.
 FD_TOPIC_FLAGS: Dict[str, str] = {

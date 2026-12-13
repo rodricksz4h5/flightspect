@@ -468,6 +468,9 @@ def check_estimator(ctx: Context) -> Tuple[List[Finding], Optional[str]]:
     if "filter_fault_flags" in es:
         f = es["filter_fault_flags"].astype(np.int64)
         prev = np.concatenate(([0], f[:-1]))
+        # a fault already set when the vehicle arms counts as new at the arming sample
+        arm_start = armed & ~np.concatenate(([False], armed[:-1]))
+        prev = np.where(arm_start, 0, prev)
         for i in np.flatnonzero(((f & ~prev) != 0) & armed):
             new = int(f[i] & ~prev[i])
             names = [_FAULT_BITS.get(b, f"bit {b}") for b in range(32) if new & (1 << b)]
@@ -626,7 +629,13 @@ def _pwm_range(ctx: Context, n: int) -> "_Range":
     for lo_name, hi_name in (("PWM_MAIN_MIN", "PWM_MAIN_MAX"), ("PWM_MIN", "PWM_MAX")):
         lo, hi = p(lo_name), p(hi_name)
         if hi is not None and hi > 0:
-            out.extend([(float(lo) if lo and lo > 0 else 1000.0, float(hi))] * min(n, 16))
+            lo = float(lo) if lo and lo > 0 else 1000.0
+            # up to 1.12, PWM_MAIN_MINn/MAXn above 0 override the global limit per channel; in
+            # 1.13 the same names belong to control allocation and are inactive without it
+            overrides = alloc is None and rel is not None and (rel[0], rel[1]) <= (1, 12)
+            for i in range(min(n, 16)):
+                lo_i, hi_i = (p(f"PWM_MAIN_MIN{i + 1}"), p(f"PWM_MAIN_MAX{i + 1}")) if overrides else (None, None)
+                out.append((float(lo_i) if lo_i and lo_i > 0 else lo, float(hi_i) if hi_i and hi_i > 0 else float(hi)))
             out.source = f"{lo_name}/{hi_name}"
             return out
     out.extend([(1000.0, 2000.0)] * min(n, 16))

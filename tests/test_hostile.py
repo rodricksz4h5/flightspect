@@ -48,7 +48,8 @@ def test_floods_of_records_pyulog_handles_one_by_one_are_refused(tmp_path, recor
     w = Writer()
     w.topic("vehicle_status", [("uint8_t", "arming_state")])
     w.data("vehicle_status", 0.0)
-    w.body += record * (ulog.MAX_ODD_RECORDS + 1)
+    limit = ulog.MAX_ODD_RECORDS if what != "dropout" else ulog._ODD_LIMITS["logger dropout records"]
+    w.body += record * (limit + 1)
     with pytest.raises(FlightSpectError, match=what):
         call("ulog_read", path=w.save(tmp_path / "flood.ulg"), topic="vehicle_status")
 
@@ -122,6 +123,82 @@ def test_short_name_cannot_hide_another_suffix(tmp_path):
 def test_alternate_data_streams_are_refused(tmp_path):
     with pytest.raises(FlightSpectError, match="alternate data streams"):
         call("ulog_export", path=SMALL, out=str(tmp_path / "flight.ulg:evil.csv"), topic="vehicle_attitude")
+
+
+def _nested(w):
+    w.defs += _msg(b"F", b"inner:uint8_t[60000] a;")
+    w.defs += _msg(b"F", b"vehicle_status:uint64_t timestamp;inner[2000] b;")
+    w.body += _msg(b"A", struct.pack("<BH", 0, 0) + b"vehicle_status")
+    return w
+
+
+def test_appended_data_flag_does_not_switch_off_the_scan(tmp_path):
+    w = _nested(Writer())
+    w.head[16 + 3 + 8] |= 1   # incompat_flags[0] bit 0: "appended data" (offsets left at zero)
+    with pytest.raises(FlightSpectError, match="expands to more than"):
+        call("ulog_info", path=w.save(tmp_path / "appended.ulg"))
+
+
+def test_a_stray_byte_does_not_switch_off_the_flood_caps(tmp_path):
+    w = Writer()
+    w.topic("vehicle_status", [("uint8_t", "arming_state")])
+    w.data("vehicle_status", 0.0)
+    w.body += b"\x00" + _msg(b"Z", b"") * (ulog.MAX_ODD_RECORDS + 1)
+    with pytest.raises(FlightSpectError, match="unknown types"):
+        call("ulog_info", path=w.save(tmp_path / "stray.ulg"))
+
+
+def test_too_much_damage_is_refused(tmp_path):
+    w = Writer()
+    w.topic("vehicle_status", [("uint8_t", "arming_state")])
+    w.data("vehicle_status", 0.0)
+    w.body += b"\x00" * (ulog.MAX_DAMAGED_BYTES + 10)
+    with pytest.raises(FlightSpectError, match="MiB of it is not ULog"):
+        call("ulog_info", path=w.save(tmp_path / "damage.ulg"))
+
+
+def test_deep_nesting_cannot_hide_a_blow_up(tmp_path):
+    # 5000 x 5000 split across the depth limit, reached through the topic first
+    w = Writer()
+    w.defs += _msg(b"F", b"vehicle_status:uint64_t timestamp;t0 z;")
+    for k in range(31):
+        w.defs += _msg(b"F", b"t%d:t%d y;" % (k, k + 1))
+    w.defs += _msg(b"F", b"t31:mid[5000] x;")   # at depth 32: its children sit past the depth limit
+    w.defs += _msg(b"F", b"mid:uint8_t[5000] a;")
+    w.body += _msg(b"A", struct.pack("<BH", 0, 0) + b"vehicle_status")
+    with pytest.raises(FlightSpectError, match="expands to more than"):
+        call("ulog_info", path=w.save(tmp_path / "deep.ulg"))
+
+
+def test_quiet_threads_are_silenced_and_others_are_not(capfd):
+    """Deterministic: a parsing thread's prints vanish while another thread's print shows,
+    two parsing threads overlap (no global lock), and stdout comes back afterwards."""
+    original = sys.stdout
+    inside = threading.Barrier(2)
+    leave = threading.Event()
+
+    def parser(tag):
+        with ulog._quiet():
+            print(f"pyulog noise {tag}")
+            inside.wait(timeout=10)      # both threads are inside at once
+            leave.wait(timeout=10)
+            print(f"more noise {tag}")
+    threads = [threading.Thread(target=parser, args=(k,)) for k in range(2)]
+    for t in threads:
+        t.start()
+    import time
+    for _ in range(200):
+        if ulog._users == 2:
+            break
+        time.sleep(0.01)
+    assert ulog._users == 2
+    print("visible from the main thread")
+    leave.set()
+    for t in threads:
+        t.join()
+    out = capfd.readouterr().out
+    assert "visible from the main thread" in out and "noise" not in out
+    assert sys.stdout is original and ulog._users == 0
 
 
 def test_concurrent_parses_never_print(tmp_path, capfd):
