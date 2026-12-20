@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flightspect"
-version = "0.1.0"
+version = "0.1.1"
 description = "Find what went wrong in a PX4 flight log (ULog), from the command line or any AI agent over MCP"
 readme = "README.md"
 requires-python = ">=3.10"

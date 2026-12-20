@@ -1,5 +1,5 @@
 name: flightspect
-version: 0.1.0
+version: 0.1.1
 author: rodricksz4h5
 description: >-
   Inspect PX4 flight logs (ULog .ulg) on the local disk. ulog_check finds what went
@@ -23,7 +23,7 @@ description: >-
 requires_hermes: ">=0.22.0"
 license: MIT
 python_dependencies:
-  - "flightspect==0.1.0"
+  - "flightspect==0.1.1"
 provides_tools:
   - ulog_check
   - ulog_info

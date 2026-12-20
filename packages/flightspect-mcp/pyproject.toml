@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flightspect-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server that finds what went wrong in PX4 flight logs (ULog): run it with uvx flightspect-mcp"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,7 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
-dependencies = ["flightspect[mcp]==0.1.0"]
+dependencies = ["flightspect[mcp]==0.1.1"]
 
 [project.urls]
 Homepage = "https://github.com/rodricksz4h5/flightspect"
